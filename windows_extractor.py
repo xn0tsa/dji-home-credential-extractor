@@ -28,8 +28,7 @@ SCRIPT_DIR = Path(__file__).parent
 OUTPUT_FILE = SCRIPT_DIR / "dji_credentials.txt"
 ENV_FILE = SCRIPT_DIR / ".env"
 
-os_import = __import__("os")
-os_import.system("color")
+os.system("")
 
 
 class C:
@@ -103,8 +102,8 @@ def connect_emulator(port):
     status = None
     for line in devices.splitlines():
         line = line.strip()
-        if line.startswith(endpoint):
-            parts = line.split()
+        parts = line.split()
+        if parts and parts[0] == endpoint:
             status = parts[1] if len(parts) > 1 else ""
             break
 
@@ -125,7 +124,6 @@ def check_root(port):
 
     # On Nox/BlueStacks with root enabled, the shell often already runs as root.
     # 'adb root' may return 'adbd is already running as root' or may not work.
-    adb(f"-s 127.0.0.1:{port} shell su -c whoami", timeout=10)
     whoami = adb(f"-s 127.0.0.1:{port} shell whoami", timeout=10) or ""
 
     if "root" in whoami:
@@ -163,7 +161,10 @@ Once logged in, press ENTER to continue...{C.END}
 # /proc/<pid>/maps, dump the readable (rw) regions, then scan for credentials.
 # This replaces the old fixed 0x12c00000 offset, which is not mapped on every
 # emulator/architecture (e.g. ARM64), and skips the unreadable (---p) guard
-# regions that made a single large `dd` stop early. __PID__ is substituted in.
+# regions that made a single large `dd` stop early. Page offsets are computed
+# in awk (IEEE-754 double, exact up to 2^53) because Android's mksh treats
+# 32-bit-range hex literals >= 0x80000000 as negative in $((...)).
+# __PID__ is substituted in.
 DUMP_EXTRACT_SCRIPT = r"""
 PID=__PID__
 OUT=/data/local/tmp/heap.bin
@@ -173,39 +174,49 @@ rm -f "$OUT" "$STR"
 
 select_regions() {
   awk -v mode="$1" '
+  BEGIN {
+    h["0"]=0;h["1"]=1;h["2"]=2;h["3"]=3;h["4"]=4;
+    h["5"]=5;h["6"]=6;h["7"]=7;h["8"]=8;h["9"]=9;
+    h["a"]=10;h["b"]=11;h["c"]=12;h["d"]=13;h["e"]=14;h["f"]=15;
+    h["A"]=10;h["B"]=11;h["C"]=12;h["D"]=13;h["E"]=14;h["F"]=15;
+  }
   {
     perms=$2; name=""
     for (i=6; i<=NF; i++) name = name (i>6 ? " " : "") $i
     if (perms !~ /^rw/) next
     if (name ~ /\.art/) next
-    if (mode == "dalvik") { if (name !~ /dalvik/) next }
-    else { if (!(name == "" || name ~ /^\[anon/ || name ~ /dalvik/)) next }
-    split($1, a, "-"); print a[1], a[2]
+    if (mode == "dalvik" && name !~ /dalvik/) next
+    if (mode == "anon_only" && name ~ /dalvik/) next
+    if (mode == "anon_only" && name != "" && name !~ /^\[anon/) next
+    split($1, a, "-")
+    s = 0; n = split(a[1], d, ""); for (i=1; i<=n; i++) s = s*16 + h[d[i]]
+    e = 0; m = split(a[2], d, ""); for (i=1; i<=m; i++) e = e*16 + h[d[i]]
+    if (e > s) printf "%.0f %.0f\n", s / 4096, (e - s) / 4096
   }' "$MAPS"
 }
 
 dump_mode() {
-  select_regions "$1" | while read s e; do
-    start=$((0x$s)); end=$((0x$e)); len=$((end - start))
-    [ "$len" -le 0 ] && continue
-    dd if=/proc/$PID/mem bs=4096 skip=$((start / 4096)) count=$((len / 4096)) 2>/dev/null >> "$OUT"
+  select_regions "$1" | while read skip count; do
+    [ "$count" -gt 0 ] 2>/dev/null || continue
+    dd if=/proc/$PID/mem bs=4096 skip="$skip" count="$count" 2>/dev/null >> "$OUT"
   done
 }
 
-# Prefer the Dalvik (Java) heap, where the token and SharedPreferences live.
-# If that comes up tiny (unexpected region naming), fall back to all anon+heap.
+# Prefer the Dalvik (Java) heap, where SharedPreferences and tokens usually live.
+# Fall back to anonymous/Dart heap regions if Dalvik is tiny or lacks the token.
 dump_mode dalvik
 SZ=$(wc -c < "$OUT" 2>/dev/null || echo 0)
-if [ "${SZ:-0}" -lt 1048576 ]; then
+strings "$OUT" > "$STR" 2>/dev/null
+if [ "${SZ:-0}" -lt 1048576 ] || ! grep -q 'US_[A-Za-z0-9_-]\{50,\}' "$STR" 2>/dev/null; then
   : > "$OUT"
-  dump_mode anon
-  SZ=$(wc -c < "$OUT" 2>/dev/null || echo 0)
+  dump_mode anon_only
+  SZ2=$(wc -c < "$OUT" 2>/dev/null || echo 0)
+  strings "$OUT" >> "$STR" 2>/dev/null
+  SZ=$(awk "BEGIN { printf \"%.0f\", ${SZ:-0} + ${SZ2:-0} }")
 fi
 
 echo "=== DUMP_SIZE ==="
 echo "${SZ:-0}"
-
-strings "$OUT" > "$STR" 2>/dev/null
 
 echo "=== USER_TOKEN ==="
 grep -o 'US_[A-Za-z0-9_-]\{50,\}' "$STR" | head -1
@@ -267,11 +278,10 @@ def extract_credentials(port):
         return out, creds, size
 
     # The whole dump+scan runs in one pushed script that recreates heap.bin each
-    # time, so a su retry just re-dumps as root. Retry when the unprivileged
-    # shell could not read the heap (empty dump) or when no token was recovered —
-    # not on the mere presence of the "=== USER_TOKEN ===" header.
+    # time, so a su retry just re-dumps as root when the unprivileged shell
+    # could not read /proc/<pid>/mem (0-byte dump).
     output, credentials, dump_bytes = extract_once(use_su=False)
-    if dump_bytes == 0 or not credentials.get("user_token"):
+    if dump_bytes == 0:
         info("Retrying via su (root)...")
         out2, cred2, size2 = extract_once(use_su=True)
         if size2 > dump_bytes or (cred2.get("user_token") and not credentials.get("user_token")):
