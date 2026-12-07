@@ -446,9 +446,9 @@ def extract_credentials():
     echo "=== USER_TOKEN ===" &&
     strings heap.bin | grep -o 'US_[A-Za-z0-9_-]\\{50,\\}' | head -1 &&
     echo "=== USER_ID ===" &&
-    strings heap.bin | grep -A 1 'flutter.user_id' | grep -o '[0-9]\\{15,\\}' | head -1 &&
+    strings heap.bin | grep -B 1 'flutter.user_id' | grep -o '[0-9]\\{15,\\}' | head -1 &&
     echo "=== USER_EMAIL ===" &&
-    strings heap.bin | grep -A 1 'flutter.user_email' | grep -oE '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}' | head -1 &&
+    strings heap.bin | grep -B 1 'flutter.user_email' | grep -oE '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}' | head -1 &&
     echo "=== USER_NAME ===" &&
     strings heap.bin | grep -o 'djiuser_[A-Za-z0-9_]*' | head -1 &&
     echo "=== DEVICE_SN ===" &&
@@ -458,7 +458,7 @@ def extract_credentials():
     echo "=== IOT_URL ===" &&
     strings heap.bin | grep -o 'things-access[a-z0-9.-]*\\.iot\\.djigate\\.com' | head -1 &&
     echo "=== DEVICE_UUID ===" &&
-    strings heap.bin | grep -A 1 'flutter._deviceUUIDKey' | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1 &&
+    strings heap.bin | grep -B 1 'flutter._deviceUUIDKey' | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1 &&
     rm -f heap.bin
     """
 
