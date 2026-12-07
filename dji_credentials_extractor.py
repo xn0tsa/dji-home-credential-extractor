@@ -25,6 +25,7 @@ Usage:
 import os
 import sys
 import subprocess
+import tempfile
 import time
 import re
 import json
@@ -95,6 +96,96 @@ def run_command(cmd, check=True, capture=True, timeout=None):
         return None
     except subprocess.TimeoutExpired:
         return None
+
+
+# On-device shell script: locate the Dalvik/app heap dynamically from
+# /proc/<pid>/maps, dump the readable (rw) regions, then scan for credentials.
+# This replaces the old fixed 0x12c00000 offset, which is not mapped on every
+# emulator/architecture (e.g. ARM64), and skips the unreadable (---p) guard
+# regions that made a single large `dd` stop early. __PID__ is substituted in.
+DUMP_EXTRACT_SCRIPT = r"""
+PID=__PID__
+OUT=/data/local/tmp/heap.bin
+STR=/data/local/tmp/heap.str
+MAPS=/proc/$PID/maps
+rm -f "$OUT" "$STR"
+
+select_regions() {
+  awk -v mode="$1" '
+  {
+    perms=$2; name=""
+    for (i=6; i<=NF; i++) name = name (i>6 ? " " : "") $i
+    if (perms !~ /^rw/) next
+    if (name ~ /\.art/) next
+    if (mode == "dalvik") { if (name !~ /dalvik/) next }
+    else { if (!(name == "" || name ~ /^\[anon/ || name ~ /dalvik/)) next }
+    split($1, a, "-"); print a[1], a[2]
+  }' "$MAPS"
+}
+
+dump_mode() {
+  select_regions "$1" | while read s e; do
+    start=$((0x$s)); end=$((0x$e)); len=$((end - start))
+    [ "$len" -le 0 ] && continue
+    dd if=/proc/$PID/mem bs=4096 skip=$((start / 4096)) count=$((len / 4096)) 2>/dev/null >> "$OUT"
+  done
+}
+
+# Prefer the Dalvik (Java) heap, where the token and SharedPreferences live.
+# If that comes up tiny (unexpected region naming), fall back to all anon+heap.
+dump_mode dalvik
+SZ=$(wc -c < "$OUT" 2>/dev/null || echo 0)
+if [ "${SZ:-0}" -lt 1048576 ]; then
+  : > "$OUT"
+  dump_mode anon
+  SZ=$(wc -c < "$OUT" 2>/dev/null || echo 0)
+fi
+
+echo "=== DUMP_SIZE ==="
+echo "${SZ:-0}"
+
+strings "$OUT" > "$STR" 2>/dev/null
+
+echo "=== USER_TOKEN ==="
+grep -o 'US_[A-Za-z0-9_-]\{50,\}' "$STR" | head -1
+echo "=== USER_ID ==="
+grep -B 1 'flutter.user_id' "$STR" | grep -o '[0-9]\{15,\}' | head -1
+echo "=== USER_EMAIL ==="
+grep -B 1 'flutter.user_email' "$STR" | grep -oE '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}' | head -1
+echo "=== USER_NAME ==="
+grep -o 'djiuser_[A-Za-z0-9_]*' "$STR" | head -1
+echo "=== DEVICE_SN ==="
+(grep -oE '"sn":"[A-Z0-9]+"|"device_sn":"[A-Z0-9]+"' "$STR" | head -1 | grep -oE '[A-Z0-9]{10,}' || grep -oE '[0-9][A-Z]{3,4}[A-Z0-9]{8,}' "$STR" | sort | uniq -c | sort -rn | head -1 | sed 's/^[[:space:]]*[0-9]*[[:space:]]*//')
+echo "=== PAIR_UUID ==="
+grep -oE 'ROMO-[A-Z0-9]+' "$STR" | head -1
+echo "=== IOT_URL ==="
+grep -o 'things-access[a-z0-9.-]*\.iot\.djigate\.com' "$STR" | head -1
+echo "=== DEVICE_UUID ==="
+grep -B 1 'flutter._deviceUUIDKey' "$STR" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1
+rm -f "$OUT" "$STR"
+""".strip()
+
+
+def adb_shell_script(script, timeout=240):
+    """Push a shell script to the connected device and run it, avoiding the
+    quoting pitfalls of embedding awk/grep inside `adb shell "..."`."""
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.sh', delete=False,
+                                     encoding='utf-8', newline='\n') as f:
+        f.write(script)
+        local_path = f.name
+    try:
+        push = subprocess.run(
+            f'adb push "{local_path}" /data/local/tmp/extract.sh',
+            shell=True, capture_output=True, timeout=30,
+        )
+        if push.returncode != 0:
+            return None
+        out = run_command("adb shell sh /data/local/tmp/extract.sh",
+                          check=False, timeout=timeout)
+        run_command("adb shell rm -f /data/local/tmp/extract.sh", check=False, timeout=10)
+        return out
+    finally:
+        os.unlink(local_path)
 
 
 def check_homebrew():
@@ -409,64 +500,17 @@ def extract_credentials():
     pid = pid.strip().split()[0]  # Get first PID if multiple
     print_success(f"Process found: PID {pid}")
 
-    print_step("4.2", "Extracting memory (this may take a moment)...")
+    print_step("4.2", "Locating heap via /proc/<pid>/maps and dumping memory...")
 
-    # Calculate skip value (0x12c00000 / 1048576 = 300)
-    skip_value = 0x12c00000 // 1048576  # = 300
-
-    # Dump memory - use simpler command
-    dump_cmd = f"dd if=/proc/{pid}/mem bs=1048576 skip={skip_value} count=500 of=/data/local/tmp/heap.bin"
-
-    print_info(f"Command: {dump_cmd}")
-
-    result = run_command(f'adb shell "{dump_cmd}" 2>&1', check=False, timeout=180)
-
-    # Check if file was created
-    file_check = run_command("adb shell ls -la /data/local/tmp/heap.bin", check=False)
-
-    if not file_check or "No such file" in str(file_check):
-        print_error("Memory dump failed")
-        print_info(f"Result: {result}")
-
-        # Try alternative method with cat
-        print_info("Trying alternative method...")
-        alt_cmd = f"cat /proc/{pid}/maps | head -5"
-        maps = run_command(f'adb shell "{alt_cmd}"', check=False)
-        print_info(f"Memory maps: {maps}")
-
-        return None
-
-    print_success(f"Memory extracted: {file_check}")
-
-    print_step("4.3", "Analyzing data...")
-
-    # Extract strings and search for credentials
-    extract_cmd = """
-    cd /data/local/tmp &&
-    echo "=== USER_TOKEN ===" &&
-    strings heap.bin | grep -o 'US_[A-Za-z0-9_-]\\{50,\\}' | head -1 &&
-    echo "=== USER_ID ===" &&
-    strings heap.bin | grep -B 1 'flutter.user_id' | grep -o '[0-9]\\{15,\\}' | head -1 &&
-    echo "=== USER_EMAIL ===" &&
-    strings heap.bin | grep -B 1 'flutter.user_email' | grep -oE '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}' | head -1 &&
-    echo "=== USER_NAME ===" &&
-    strings heap.bin | grep -o 'djiuser_[A-Za-z0-9_]*' | head -1 &&
-    echo "=== DEVICE_SN ===" &&
-    (strings heap.bin | grep -oE '"sn":"[A-Z0-9]+"|"device_sn":"[A-Z0-9]+"' | head -1 | grep -oE '[A-Z0-9]{10,}' || strings heap.bin | grep -oE '[0-9][A-Z]{3,4}[A-Z0-9]{8,}' | sort | uniq -c | sort -rn | head -1 | sed 's/^[[:space:]]*[0-9]*[[:space:]]*//' ) &&
-    echo "=== PAIR_UUID ===" &&
-    strings heap.bin | grep -oE 'ROMO-[A-Z0-9]+' | head -1 &&
-    echo "=== IOT_URL ===" &&
-    strings heap.bin | grep -o 'things-access[a-z0-9.-]*\\.iot\\.djigate\\.com' | head -1 &&
-    echo "=== DEVICE_UUID ===" &&
-    strings heap.bin | grep -B 1 'flutter._deviceUUIDKey' | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1 &&
-    rm -f heap.bin
-    """
-
-    output = run_command(f'adb shell "{extract_cmd}"', check=False, timeout=60)
+    script = DUMP_EXTRACT_SCRIPT.replace("__PID__", pid)
+    output = adb_shell_script(script, timeout=240)
 
     if not output:
-        print_error("Extraction failed")
+        print_error("Extraction returned empty output")
+        print_info("Make sure root is enabled and DJI Home is running.")
         return None
+
+    print_step("4.3", "Parsing credentials from dump...")
 
     # Parse output
     credentials = {}
@@ -479,6 +523,18 @@ def extract_credentials():
         elif line and current_key:
             credentials[current_key] = line
             current_key = None
+
+    try:
+        dump_bytes = int(credentials.pop("dump_size", "0"))
+    except ValueError:
+        dump_bytes = 0
+
+    if dump_bytes == 0:
+        print_error("Memory dump is empty (0 bytes) - no readable heap regions were captured")
+        print_info("Check that root works (adb shell su -c id) and that the app is running.")
+        return None
+
+    print_success(f"Heap dump: {dump_bytes // (1024 * 1024)} MB from dynamically located regions")
 
     # Validate
     if not credentials.get("user_token"):
