@@ -98,7 +98,7 @@ On Windows the emulator is not created for you: you install and run it yourself,
    on `62001`:
 
    ```bash
-   python windows_extractor.py --port 62025
+   python windows_extractor.py --port 62001
    ```
 
 6. Credentials are saved to `.env` and `dji_credentials.txt`, same as the macOS route.

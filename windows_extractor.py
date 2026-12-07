@@ -99,8 +99,19 @@ def connect_emulator(port):
     info(f"adb connect: {out}")
 
     devices = adb("devices") or ""
-    if f"127.0.0.1:{port}" not in devices or "device" not in devices:
-        err(f"Could not connect to the emulator on port {port}.")
+    endpoint = f"127.0.0.1:{port}"
+    status = None
+    for line in devices.splitlines():
+        line = line.strip()
+        if line.startswith(endpoint):
+            parts = line.split()
+            status = parts[1] if len(parts) > 1 else ""
+            break
+
+    if status != "device":
+        err(f"Emulator not ready on port {port} (status: {status or 'not found'}).")
+        if status in ("offline", "unauthorized"):
+            info("The device is listed but not usable — restart ADB in the emulator and retry.")
         info("Check that ADB is enabled in the emulator (Nox: toggle ADB in Settings; "
              "BlueStacks: Settings > Advanced > Android Debug Bridge).")
         info("If the port is different, pass --port <port> (Nox is often 62001, BlueStacks 62025).")
@@ -205,7 +216,7 @@ grep -B 1 'flutter.user_email' "$STR" | grep -oE '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-
 echo "=== USER_NAME ==="
 grep -o 'djiuser_[A-Za-z0-9_]*' "$STR" | head -1
 echo "=== DEVICE_SN ==="
-(grep -oE '"sn":"[A-Z0-9]+"|"device_sn":"[A-Z0-9]+"' "$STR" | head -1 | grep -oE '[A-Z0-9]{10,}' || grep -oE '[0-9][A-Z]{3,4}[A-Z0-9]{8,}' "$STR" | sort | uniq -c | sort -rn | head -1 | sed 's/^[[:space:]]*[0-9]*[[:space:]]*//')
+grep -oE '"sn":"[A-Z0-9]+"|"device_sn":"[A-Z0-9]+"' "$STR" | head -1 | grep -oE '[A-Z0-9]{10,}'
 echo "=== PAIR_UUID ==="
 grep -oE 'ROMO-[A-Z0-9]+' "$STR" | head -1
 echo "=== IOT_URL ==="
@@ -238,31 +249,35 @@ def extract_credentials(port):
     step(4, "Locating heap regions via /proc/<pid>/maps and dumping...")
     script = DUMP_EXTRACT_SCRIPT.replace("__PID__", pid)
 
-    output = adb_push_exec(script, device, use_su=False, timeout=240)
-    if not output or "USER_TOKEN" not in output:
-        info("Retrying via su (root)...")
-        output = adb_push_exec(script, device, use_su=True, timeout=240)
+    def extract_once(use_su):
+        out = adb_push_exec(script, device, use_su=use_su, timeout=240) or ""
+        creds = {}
+        key = None
+        for line in out.split("\n"):
+            line = line.strip()
+            if line.startswith("=== ") and line.endswith(" ==="):
+                key = line[4:-4].lower()
+            elif line and key:
+                creds[key] = line
+                key = None
+        try:
+            size = int(creds.pop("dump_size", "0"))
+        except ValueError:
+            size = 0
+        return out, creds, size
 
-    if not output:
-        err("Extraction returned empty output. Make sure root is enabled in the emulator.")
-        return None
+    # The whole dump+scan runs in one pushed script that recreates heap.bin each
+    # time, so a su retry just re-dumps as root. Retry when the unprivileged
+    # shell could not read the heap (empty dump) or when no token was recovered —
+    # not on the mere presence of the "=== USER_TOKEN ===" header.
+    output, credentials, dump_bytes = extract_once(use_su=False)
+    if dump_bytes == 0 or not credentials.get("user_token"):
+        info("Retrying via su (root)...")
+        out2, cred2, size2 = extract_once(use_su=True)
+        if size2 > dump_bytes or (cred2.get("user_token") and not credentials.get("user_token")):
+            output, credentials, dump_bytes = out2, cred2, size2
 
     step(5, "Parsing credentials from dump...")
-    credentials = {}
-    current_key = None
-    for line in output.split("\n"):
-        line = line.strip()
-        if line.startswith("=== ") and line.endswith(" ==="):
-            current_key = line[4:-4].lower()
-        elif line and current_key:
-            credentials[current_key] = line
-            current_key = None
-
-    try:
-        dump_bytes = int(credentials.pop("dump_size", "0"))
-    except ValueError:
-        dump_bytes = 0
-
     if dump_bytes == 0:
         err("Memory dump is empty (0 bytes) — no readable heap regions were captured.")
         info("Check that root works (adb shell su -c id) and that DJI Home is running.")
@@ -285,8 +300,13 @@ def test_api(credentials):
     try:
         import requests
     except ImportError:
-        subprocess.run("pip install requests", shell=True)
-        import requests
+        subprocess.run([sys.executable, "-m", "pip", "install", "requests"])
+        try:
+            import requests
+        except ImportError:
+            warn("Could not install 'requests'; skipping the API test.")
+            info("Extracted credentials are kept; MQTT details will be fetched at runtime.")
+            return credentials
 
     token = credentials.get("user_token")
     if not token:

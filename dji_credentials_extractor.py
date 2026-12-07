@@ -155,7 +155,7 @@ grep -B 1 'flutter.user_email' "$STR" | grep -oE '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-
 echo "=== USER_NAME ==="
 grep -o 'djiuser_[A-Za-z0-9_]*' "$STR" | head -1
 echo "=== DEVICE_SN ==="
-(grep -oE '"sn":"[A-Z0-9]+"|"device_sn":"[A-Z0-9]+"' "$STR" | head -1 | grep -oE '[A-Z0-9]{10,}' || grep -oE '[0-9][A-Z]{3,4}[A-Z0-9]{8,}' "$STR" | sort | uniq -c | sort -rn | head -1 | sed 's/^[[:space:]]*[0-9]*[[:space:]]*//')
+grep -oE '"sn":"[A-Z0-9]+"|"device_sn":"[A-Z0-9]+"' "$STR" | head -1 | grep -oE '[A-Z0-9]{10,}'
 echo "=== PAIR_UUID ==="
 grep -oE 'ROMO-[A-Z0-9]+' "$STR" | head -1
 echo "=== IOT_URL ==="
@@ -554,8 +554,13 @@ def test_api(credentials):
     try:
         import requests
     except ImportError:
-        run_command("pip3 install requests", check=False)
-        import requests
+        subprocess.run([sys.executable, "-m", "pip", "install", "requests"])
+        try:
+            import requests
+        except ImportError:
+            print_warning("Could not install 'requests'; skipping the API test.")
+            print_info("Extracted credentials are kept; MQTT details will be fetched at runtime.")
+            return credentials
 
     user_token = credentials.get("user_token")
     if not user_token:
