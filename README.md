@@ -23,14 +23,24 @@ The DJI Home app stores authentication tokens in memory after login. This script
 | MQTT broker | `crobot-mqtt-us.djigate.com:8883` (TLS) |
 | MQTT credentials | `user_uuid` + dynamic password (obtained via API, expires ~4h) |
 
+## Two ways to run it
+
+| Script | Platform | Emulator |
+|--------|----------|----------|
+| [`dji_credentials_extractor.py`](dji_credentials_extractor.py) | macOS | Creates and manages its own rooted emulator (via Homebrew + Android SDK) |
+| [`windows_extractor.py`](windows_extractor.py) | Windows | Connects over ADB to an emulator you already run (Nox, BlueStacks, ...) |
+
+Both extract the same credentials. Pick the one for your OS.
+
 ## Prerequisites
 
-- **macOS** (uses Homebrew for dependencies)
 - **DJI Home APK** (`com.dji.home.apk`) — download from [APKMirror](https://www.apkmirror.com/apk/dji-technology-co-ltd/dji-home/) or [APKPure](https://apkpure.com/dji-home/com.dji.home)
 - **Internet connection**
 - **DJI account** with a paired Romo robot vacuum
+- **macOS route:** Homebrew (the script installs the rest)
+- **Windows route:** an Android emulator (Nox or BlueStacks) + ADB (bundled with Android platform-tools)
 
-## Usage
+## Usage — macOS (automated emulator)
 
 1. Download the DJI Home APK and place it in the same directory as the script:
 
@@ -56,6 +66,45 @@ python3 dji_credentials_extractor.py
 4. Credentials are saved to:
    - `.env` — environment variables for use with MQTT clients
    - `dji_credentials.txt` — human-readable summary
+
+## Usage — Windows (Nox / BlueStacks)
+
+On Windows the emulator is not created for you: you install and run it yourself, then
+`windows_extractor.py` connects to it over ADB and dumps the DJI Home process memory.
+
+1. **Install an Android emulator** — [Nox](https://www.bignox.com/) (tested) or BlueStacks.
+
+2. **Enable root and ADB.**
+   - **Root:** turn it on from the emulator's own menu (in Nox, the *Root* toggle in the
+     system settings).
+   - **ADB:** enable it from inside Android — *Settings > About tablet*, tap *Build number*
+     7 times to unlock *Developer options*, then enable *USB debugging / Android debugging*.
+
+3. **Install the DJI Home APK** inside the emulator (drag the `.apk` onto the window, or use
+   its APK installer). It may prompt you to install a **different Android version** — accept it
+   if asked.
+
+4. **Log in to DJI Home** and make sure the **ROMO is visible on the main screen**. Leave the
+   app open on that screen.
+
+5. **Run the extractor** from this folder (install Python 3 and the Android platform-tools
+   first so `adb` is on your `PATH`):
+
+   ```bash
+   python windows_extractor.py
+   ```
+
+   If the ADB port is different from the default (`62025`), pass it explicitly — Nox is often
+   on `62001`:
+
+   ```bash
+   python windows_extractor.py --port 62025
+   ```
+
+6. Credentials are saved to `.env` and `dji_credentials.txt`, same as the macOS route.
+
+> This Windows script is based on the original project by
+> [xn0tsa](https://github.com/xn0tsa/dji-home-credential-extractor).
 
 ## How MQTT Works After Extraction
 

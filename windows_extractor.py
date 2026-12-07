@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """
-DJI Home Credentials Extractor - BlueStacks 5
-==============================================
+DJI Home Credentials Extractor - Windows Android emulator
+=========================================================
 
-Prerequisite: BlueStacks 5 with root + ADB enabled, DJI Home installed and logged in.
+Extracts DJI Home credentials from an Android emulator running on Windows
+(tested with Nox; also works with BlueStacks and other ADB-reachable emulators).
+
+Prerequisite: emulator running with root + ADB enabled, DJI Home installed
+and logged in, with the ROMO visible on the main screen.
 
 Usage:
-    python bluestacks_extractor.py [--port 62025]
+    python windows_extractor.py [--port 62025]
+
+The ADB port depends on the emulator (Nox is often 62001, BlueStacks 62025).
 """
 
 import argparse
@@ -86,26 +92,27 @@ def adb_push_exec(script, device, use_su=False, timeout=180):
         os.unlink(local_path)
 
 
-def connect_bluestacks(port):
-    step(1, f"Connecting to BlueStacks 5 on 127.0.0.1:{port}...")
+def connect_emulator(port):
+    step(1, f"Connecting to the emulator on 127.0.0.1:{port}...")
 
     out = adb(f"connect 127.0.0.1:{port}")
     info(f"adb connect: {out}")
 
     devices = adb("devices") or ""
     if f"127.0.0.1:{port}" not in devices or "device" not in devices:
-        err(f"Could not connect to BlueStacks on port {port}.")
-        info("Check: BlueStacks Settings > Advanced > Android Debug Bridge (ADB) is ON.")
-        info("If the port is different, pass --port <port> (e.g. --port 5556).")
+        err(f"Could not connect to the emulator on port {port}.")
+        info("Check that ADB is enabled in the emulator (Nox: toggle ADB in Settings; "
+             "BlueStacks: Settings > Advanced > Android Debug Bridge).")
+        info("If the port is different, pass --port <port> (Nox is often 62001, BlueStacks 62025).")
         sys.exit(1)
 
-    ok(f"Connected to BlueStacks (127.0.0.1:{port})")
+    ok(f"Connected to the emulator (127.0.0.1:{port})")
 
 
 def check_root(port):
     step(2, "Checking root access...")
 
-    # On BlueStacks with root enabled, the shell already runs as root.
+    # On Nox/BlueStacks with root enabled, the shell often already runs as root.
     # 'adb root' may return 'adbd is already running as root' or may not work.
     adb(f"-s 127.0.0.1:{port} shell su -c whoami", timeout=10)
     whoami = adb(f"-s 127.0.0.1:{port} shell whoami", timeout=10) or ""
@@ -121,18 +128,19 @@ def check_root(port):
         return
 
     warn("Root not detected. Memory extraction requires root.")
-    warn("Enable root in BlueStacks Settings > Advanced > Root access.")
+    warn("Enable root in the emulator (Nox: 'Root' toggle in the system settings menu; "
+         "BlueStacks: Settings > Advanced > Root access).")
 
 
 def wait_for_login(port):
     hdr("LOGIN REQUIRED")
     print(f"""{C.WARN}
-The DJI Home app must be open and you must be logged in on BlueStacks.
+The DJI Home app must be open and you must be logged in on the emulator.
 
-- Open BlueStacks
+- Open the emulator (Nox, BlueStacks, ...)
 - Launch DJI Home
 - Log in with your DJI account
-- Make sure the main screen with your robot is visible
+- Make sure the main screen with your ROMO is visible
 
 Once logged in, press ENTER to continue...{C.END}
 """)
@@ -176,7 +184,7 @@ def extract_credentials(port):
         size = adb(f"-s {device} shell ls -la /data/local/tmp/heap.bin", timeout=10) or ""
 
     if "No such file" in size or not size:
-        err("Memory dump failed. Make sure root is enabled in BlueStacks.")
+        err("Memory dump failed. Make sure root is enabled in the emulator.")
         return None
 
     ok(f"Heap dump: {size}")
@@ -350,19 +358,20 @@ Header:         x-member-token: <USER_TOKEN>
 
 
 def main():
-    parser = argparse.ArgumentParser(description="DJI Home credential extractor for BlueStacks 5")
+    parser = argparse.ArgumentParser(
+        description="DJI Home credential extractor for an Android emulator on Windows (Nox, BlueStacks, ...)")
     parser.add_argument("--port", type=int, default=62025,
-                        help="ADB port of BlueStacks 5 (default: 62025)")
+                        help="ADB port of the emulator (default: 62025; Nox is often 62001)")
     args = parser.parse_args()
 
-    hdr("DJI HOME EXTRACTOR - BLUESTACKS 5")
-    info(f"BlueStacks ADB port: {args.port}")
-    info("Make sure BlueStacks is open, DJI Home is installed, and ADB + Root are enabled.")
+    hdr("DJI HOME EXTRACTOR - WINDOWS EMULATOR")
+    info(f"Emulator ADB port: {args.port}")
+    info("Make sure the emulator is open, DJI Home is installed, and ADB + Root are enabled.")
     print()
     input(f"{C.CYAN}>>> Press ENTER to start... {C.END}")
 
     try:
-        connect_bluestacks(args.port)
+        connect_emulator(args.port)
         check_root(args.port)
         wait_for_login(args.port)
         credentials = extract_credentials(args.port)
