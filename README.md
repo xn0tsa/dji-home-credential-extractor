@@ -151,8 +151,8 @@ curl "https://home-api-vg.djigate.com/app/api/v1/users/auth/token?reason=mqtt" \
 
 ## Technical Details
 
-- Uses `google_apis` system image (rootable, unlike `google_play` images)
-- Memory dump reads 500MB starting at offset `0x12c00000` (heap region)
+- Uses `google_apis` system image (rootable, unlike `google_play` images) on macOS, or an existing rooted emulator on Windows
+- Memory dump selects readable Dalvik/anonymous heap regions dynamically from `/proc/<pid>/maps` (instead of a fixed `0x12c00000` offset)
 - Extracts strings matching known DJI token patterns (`US_...`, `flutter.user_id`, etc.)
 - MQTT credentials are **not** stored in the APK — they are fetched dynamically from the API using the `user_token`
 

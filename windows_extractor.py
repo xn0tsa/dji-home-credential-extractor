@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -67,27 +68,32 @@ def adb(cmd, timeout=30, check=False):
         return None
 
 
-def adb_push_exec(script, device, use_su=False, timeout=180):
-    """Push a shell script to the device and execute it, avoiding quoting issues."""
+def adb_push_exec(script_template, pid, device, use_su=False, timeout=180):
+    """Push a shell script into an invocation-private device directory and run
+    it, avoiding quoting issues and cross-run temp file collisions."""
+    work_dir = f"/data/local/tmp/dji_ext_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    script = script_template.replace("__PID__", pid).replace("__WORK_DIR__", work_dir)
+    remote_script = f"{work_dir}/extract.sh"
     with tempfile.NamedTemporaryFile(mode='w', suffix='.sh', delete=False,
                                      encoding='utf-8', newline='\n') as f:
         f.write(script)
         local_path = f.name
     try:
+        adb(f'-s {device} shell "mkdir -p {work_dir} && chmod 700 {work_dir}"', timeout=15)
         # adb push writes progress to stderr — check returncode instead of stdout
         r = subprocess.run(
-            f'adb -s {device} push "{local_path}" /data/local/tmp/extract.sh',
+            f'adb -s {device} push "{local_path}" "{remote_script}"',
             shell=True, capture_output=True, timeout=30,
         )
         if r.returncode != 0:
             return None
         if use_su:
-            result = adb(f'-s {device} shell su -c "sh /data/local/tmp/extract.sh"', timeout=timeout)
-        else:
-            result = adb(f'-s {device} shell sh /data/local/tmp/extract.sh', timeout=timeout)
-        adb(f'-s {device} shell rm -f /data/local/tmp/extract.sh', timeout=10)
-        return result
+            return adb(f'-s {device} shell su -c "sh {remote_script}"', timeout=timeout)
+        return adb(f'-s {device} shell sh {remote_script}', timeout=timeout)
     finally:
+        if use_su:
+            adb(f'-s {device} shell su -c "rm -rf {work_dir}"', timeout=15)
+        adb(f"-s {device} shell rm -rf {work_dir}", timeout=15)
         os.unlink(local_path)
 
 
@@ -164,12 +170,15 @@ Once logged in, press ENTER to continue...{C.END}
 # regions that made a single large `dd` stop early. Page offsets are computed
 # in awk (IEEE-754 double, exact up to 2^53) because Android's mksh treats
 # 32-bit-range hex literals >= 0x80000000 as negative in $((...)).
-# __PID__ is substituted in.
+# __PID__ and __WORK_DIR__ are substituted in per invocation.
 DUMP_EXTRACT_SCRIPT = r"""
 PID=__PID__
-OUT=/data/local/tmp/heap.bin
-STR=/data/local/tmp/heap.str
+WORK=__WORK_DIR__
+OUT="$WORK/heap.bin"
+STR="$WORK/heap.str"
 MAPS=/proc/$PID/maps
+mkdir -p "$WORK" && chmod 700 "$WORK" 2>/dev/null
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 rm -f "$OUT" "$STR"
 
 select_regions() {
@@ -234,7 +243,6 @@ echo "=== IOT_URL ==="
 grep -o 'things-access[a-z0-9.-]*\.iot\.djigate\.com' "$STR" | head -1
 echo "=== DEVICE_UUID ==="
 grep -B 1 'flutter._deviceUUIDKey' "$STR" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1
-rm -f "$OUT" "$STR"
 """.strip()
 
 
@@ -258,10 +266,9 @@ def extract_credentials(port):
     ok(f"Process PID: {pid}")
 
     step(4, "Locating heap regions via /proc/<pid>/maps and dumping...")
-    script = DUMP_EXTRACT_SCRIPT.replace("__PID__", pid)
 
     def extract_once(use_su):
-        out = adb_push_exec(script, device, use_su=use_su, timeout=240) or ""
+        out = adb_push_exec(DUMP_EXTRACT_SCRIPT, pid, device, use_su=use_su, timeout=240) or ""
         creds = {}
         key = None
         for line in out.split("\n"):
@@ -297,7 +304,10 @@ def extract_credentials(port):
 
     if not credentials.get("user_token"):
         err("User token not found — make sure you are fully logged in with the ROMO visible before pressing ENTER.")
-        info(f"Raw output:\n{output[:500]}")
+        expected = ("user_token", "user_id", "user_email", "user_name",
+                    "device_sn", "pair_uuid", "iot_url", "device_uuid")
+        missing = [k for k in expected if not credentials.get(k)]
+        info(f"Dump size: {dump_bytes} bytes; missing fields: {', '.join(missing)}")
         return None
 
     ok("Credentials extracted!")
@@ -310,16 +320,27 @@ def test_api(credentials):
     try:
         import requests
     except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "requests"])
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-input", "requests"],
+                stdin=subprocess.DEVNULL,
+                timeout=60,
+            )
+        except (subprocess.SubprocessError, OSError):
+            pass
         try:
             import requests
         except ImportError:
+            credentials["api_working"] = False
+            credentials["api_status"] = "Skipped (requests unavailable)"
             warn("Could not install 'requests'; skipping the API test.")
             info("Extracted credentials are kept; MQTT details will be fetched at runtime.")
             return credentials
 
     token = credentials.get("user_token")
     if not token:
+        credentials["api_working"] = False
+        credentials["api_status"] = "Skipped (no user token)"
         return credentials
 
     headers = {"x-member-token": token, "X-DJI-locale": "en_US"}
@@ -338,12 +359,15 @@ def test_api(credentials):
             credentials["mqtt_port"] = mqtt.get("mqtt_port")
             credentials["mqtt_user_uuid"] = mqtt.get("user_uuid")
             credentials["api_working"] = True
+            credentials["api_status"] = "OK (verified)"
             ok("API OK — MQTT credentials retrieved")
         else:
             credentials["api_working"] = False
+            credentials["api_status"] = "Failed"
             warn(f"API error: {data.get('result', {}).get('message')}")
     except Exception as e:
         credentials["api_working"] = False
+        credentials["api_status"] = "Failed"
         warn(f"API call failed: {e}")
 
     if not credentials.get("device_sn"):
@@ -387,6 +411,11 @@ def save_credentials(credentials):
     )
     ok(f".env saved: {ENV_FILE}")
 
+    api_status = credentials.get('api_status', 'Not run')
+    mqtt_broker = credentials.get('mqtt_domain') or 'crobot-mqtt-us.djigate.com (default, unverified)'
+    mqtt_port = credentials.get('mqtt_port') or '8883 (default, unverified)'
+    mqtt_user = credentials.get('mqtt_user_uuid') or 'Obtained via API (pending)'
+
     content = f"""
 ================================================================================
                     DJI HOME CREDENTIALS
@@ -409,9 +438,10 @@ IoT URL:        {credentials.get('iot_url', 'Not found')}
 
 MQTT
 ----
-Broker:         {credentials.get('mqtt_domain', 'crobot-mqtt-us.djigate.com')}
-Port:           {credentials.get('mqtt_port', 8883)}
-Username:       {credentials.get('mqtt_user_uuid', 'Obtained via API')}
+API Check:      {api_status}
+Broker:         {mqtt_broker}
+Port:           {mqtt_port}
+Username:       {mqtt_user}
 Password:       Obtained dynamically via API (expires every ~4h)
 
 API ENDPOINT
@@ -423,7 +453,16 @@ Header:         x-member-token: <USER_TOKEN>
 """
     OUTPUT_FILE.write_text(content, encoding="utf-8")
     ok(f"Full report saved: {OUTPUT_FILE}")
-    return content
+
+    summary = (
+        f"User Token:  <saved to {ENV_FILE.name} and {OUTPUT_FILE.name}>\n"
+        f"User ID:     {'Found' if credentials.get('user_id') else 'Not found'}\n"
+        f"Device SN:   {credentials.get('device_sn', 'Not found')}\n"
+        f"API Check:   {api_status}\n"
+        f"MQTT Broker: {mqtt_broker}:{mqtt_port}\n"
+        f"Files:       {ENV_FILE}, {OUTPUT_FILE}"
+    )
+    return summary
 
 
 def main():
